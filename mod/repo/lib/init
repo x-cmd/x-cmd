@@ -13,7 +13,13 @@ ___x_cmd_repo_init(){
     local main="$x_"
     local bare="$___X_CMD_REPO_ROOT/.bare/${main#"$___X_CMD_REPO_ROOT/"}.git"
 
-    [ -d "$bare" ] || N=repo M="No bare at $bare. Run 'x repo $id' first to clone, then 'x repo init $id'." log:ret:1
+    if [ -e "$main" ]; then
+        N=repo M="Already exists: $main. Use 'x repo $id' to enter it." log:ret:1
+    fi
+
+    # 'init' bootstraps a repo, so the bare is created on demand -
+    # no prior clone is required.
+    [ -d "$bare" ] || ___x_cmd_repo_init_bare "$id" "$bare" || return $?
 
     if ___x_cmd git -C "$bare" rev-parse --verify HEAD >/dev/null 2>&1; then
         N=repo M="Already initialized: $bare has commits. Use 'x repo <id>' or 'x repo wt' to manage worktrees." log:ret:1
@@ -49,7 +55,93 @@ ___x_cmd_repo_init(){
     rm -rf "$bootstrap"
     [ "$rc" -eq 0 ] || return "$rc"
 
+    # The bare's HEAD still points at the remote's default branch
+    # ('master' on some hosts). Align it with the branch we pushed.
+    ___x_cmd git -C "$bare" symbolic-ref HEAD refs/heads/main || return $?
+
     ___x_cmd git -C "$bare" worktree add "$main" main || return $?
 
+    # A worktree added from a bare has no upstream - a bare keeps no
+    # refs/remotes/* - so wire it up by hand.
+    ___x_cmd_repo_wt_set_upstream "$main" main || return $?
+
     repo:info "Repo init successfully." || :
+}
+
+# Create the bare for 'x repo init'.
+#
+# The bare is the local source of truth: 'init' moves an uninitialized
+# bare to initialized. When the bare is missing we clone it from the
+# remote; when the remote is missing (a repo that does not exist yet)
+# we create a local bare instead, so a new repo can be started
+# without the remote.
+___x_cmd_repo_init_bare(){
+    local id="$1" bare="$2"
+    local url="" x_=""
+
+    ___x_cmd_repo_giturl_ "$id" && url="$x_"
+
+    ___x_cmd mkdirp "$(dirname "$bare")" || return $?
+
+    if [ -n "$url" ] && ___x_cmd git clone --bare "$url" "$bare"; then
+        # 'git clone --bare' writes no fetch refspec: give the bare one
+        # so a later fetch can move refs/remotes/origin/*.
+        ___x_cmd_repo_bare_tracking_ "$bare" || return $?
+        return 0
+    fi
+
+    # The remote is not reachable: start a local bare. The user
+    # pushes it to the remote when the remote shows up.
+    rm -rf "$bare"
+    repo:warn "Cannot clone $url - creating a local bare instead." || :
+
+    ___x_cmd git init --bare -q "$bare" || return $?
+    ___x_cmd git -C "$bare" symbolic-ref HEAD refs/heads/main || return $?
+
+    if [ -n "$url" ]; then
+        ___x_cmd git -C "$bare" remote add origin "$url" || return $?
+    fi
+
+    ___x_cmd_repo_bare_tracking_ "$bare" || return $?
+
+    return 0
+}
+
+# Remove a repo from the x-repo layout: every worktree first, then the
+# bare.
+#
+# Dangerous by nature - the bare holds the only copy of the commits.
+# TODO: we should introduce trash for a better cycle cleanup.
+___x_cmd_repo_rm(){
+    case "${1-}" in
+        -h|--help)  ___x_cmd help -m repo rm ; return 0 ;;
+    esac
+
+    [ $# -gt 0 ] || { ___x_cmd help -m repo rm ; return 1 ; }
+
+    local id="$1"
+    local x_
+    ___x_cmd_repo_resolve_ "$id" || return $?
+    local main="$x_"
+    local bare="$___X_CMD_REPO_ROOT/.bare/${main#"$___X_CMD_REPO_ROOT/"}.git"
+
+    # Take the worktrees down through git so the bare's registry stays
+    # consistent, then drop the bare itself.
+    if [ -d "$bare" ]; then
+        local wt
+        for wt in $(___x_cmd git -C "$bare" worktree list --porcelain 2>/dev/null | ___x_cmd_cmds awk '/^worktree /{print $2}'); do
+            [ "$wt" = "$bare" ] && continue
+            ___x_cmd git -C "$bare" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+        done
+    fi
+
+    if [ -e "$main" ]; then
+        rm -rf "$main"
+    fi
+
+    if [ -d "$bare" ]; then
+        rm -rf "$bare"
+    fi
+
+    repo:info "Repo removed: $id" || :
 }

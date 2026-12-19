@@ -4,14 +4,9 @@ ___x_cmd_hub_account_login(){
     local X_help_cmd='___x_cmd_hub___help account login'
     help:arg:parse
 
-    if [ "$1" = "verify" ]; then
-        shift
-        ___x_cmd_hub_account_login_verify "$@"
-        return $?
-    fi
-
+    # 已登录检查只在交互模式做：agent 立即落 cfg（pending 态），非交互重复 login 需放行覆盖
     local token; ___x_cmd_hub_cur token:=token 2>/dev/null
-    if [ -n "$token" ]; then
+    if [ -n "$token" ] && ___x_cmd_is_stdout2tty && ___x_cmd_runmode_allow_manual; then
         if ! ___x_cmd ui yesno "You're already logged. Do you want to re-authenticate?" ; then
             hub:info "Cancelled"
             return 0
@@ -19,33 +14,26 @@ ___x_cmd_hub_account_login(){
         ___x_cmd_hub_account_logout
     fi
 
-    local login_type=
-    local ___X_CMD_HUB_LOGIN_EXPIRE="30d"
     local ___X_CMD_HUB_LOGIN_REGION=1
-    # $___X_CMD_WEBSRC_REGION = cn
     while [ $# -gt 0 ]; do
         case "$1" in
-            --expire)    ___X_CMD_HUB_LOGIN_EXPIRE="$2"  ; shift 2 ;;
-            --region)    ___X_CMD_HUB_LOGIN_REGION="$2"  ; shift 2 ;;
+            --expire)   ___x_cmd_ui_tf false "--expire is no longer supported (token lifetime is managed by the server)" ; return 1 ;;
+            --region)    [ $# -ge 2 ] || { ___x_cmd_ui_tf false "--region requires a value (0 or 1)" ; return 1 ; }
+                         ___X_CMD_HUB_LOGIN_REGION="$2"  ; shift 2 ;;
             *) break ;;
         esac
     done
 
-    login_type="$1";
-
+    local login_type="$1"
     if [ -n "$login_type" ]; then
         shift
     elif ___x_cmd_is_stdout2tty && ___x_cmd_runmode_allow_manual; then
         local _SELECT=
         ___x_cmd_ui_select "_SELECT" \
             "Login Methods:" \
-                "Open Browser to hub.x-cmd.com, you can login via GitHub/WeChat" \
+                "Open Browser and authorize this CLI (login via GitHub/WeChat/email if needed)" \
                 "Login With WeChat QR" \
                 "Login With Email Verification"
-
-                #TODO: unstable
-                # "Login With Telegram" \
-                # "Login With OneTime Password"    # SMS, Telegram, Email, WeChat
 
         case "$_SELECT" in
             1)  login_type=website ;;
@@ -57,38 +45,93 @@ ___x_cmd_hub_account_login(){
         login_type=agent
     fi
 
+    # website/agent 走统一认证（浏览器授权页）；wxqr/email 为本人直接认证（扫码/邮箱验证即登录，无授权页）
     case "$login_type" in
-        website)   ___x_cmd_hub_account_login_website    ""       ;;
-        wxqr)      ___x_cmd_hub_account_login_wechat_qr           ;;
-        email)     ___x_cmd_hub_account_login_email      "$@"     ;;
-        agent)     ___x_cmd_hub_account_login_agent      "$@"     ;;
-        *)         hub:error "Unknown login type: $login_type" ;;
+        website|browser)  ___x_cmd_hub_account_login_website          ;;
+        wxqr)             ___x_cmd_hub_account_login_wechat_qr        ;;
+        email)            ___x_cmd_hub_account_login_email    "$@"    ;;
+        agent)            ___x_cmd_hub_account_login_agent    "$@"    ;;
+        *)                hub:error "Unknown login type: $login_type (available: website, wxqr, email, agent)" ;;
     esac
 }
 
-___x_cmd_hub_account_login_website(){
-    local login_type="$1"
-    local ticket=
-    ticket="$(___x_cmd_hub_u_ticket_generate)"
+# ==================== 统一认证（/auth/start → 浏览器授权 → /auth/status 轮询）====================
 
-    local url; url="https://hub.x-cmd.com/login?ticket=${ticket}&type=${login_type}&expire=${___X_CMD_HUB_LOGIN_EXPIRE}&region=${___X_CMD_HUB_LOGIN_REGION}"
-    hub:debug "Open url: $url"
-
-    local msg=
-    if msg=$(___x_cmd browse "$url" 2>&1) ; then
-        ___x_cmd_ui_tf true "Browser opened for third-party authentication. Please complete the login process in the browser."
-        ___x_cmd_ui_tf true "If the browser does not open automatically, please copy the URL below to your browser: $url"
-    else
-        hub:warn "Failed to open url use browser ($msg)"
-        printf "Please open the url in your browser: %s\n" "$url"
+# 读或生成 device_id（首次登录生成 uuid 并写入 cfg；u_curl 会自动携带 X-Device-Id）
+___x_cmd_hub_account_login_ensure_device(){
+    local device_id=
+    ___x_cmd_hub_cur device_id:=device_id 2>/dev/null
+    if [ -n "$device_id" ]; then
+        printf "%s\n" "$device_id"
+        return 0
     fi
-    ___x_cmd ui yesno "Did you complete the authentication in your browser?" || return 1
+    device_id="cli-$(___x_cmd rand uuid)"
+    ___x_cmd_hub_cfg --set device_id="$device_id" || return 1
+    printf "%s\n" "$device_id"
+}
 
-    ___x_cmd_hub_account___verify "$ticket"
+# 调 POST /auth/start；stdout 输出 token + verify_url 两行。
+# $3 可选 ticket（本人直接认证绑定）；$4 可选申请 scopes（JSON 数组字面量，确认页预勾选依据）
+___x_cmd_hub_account_login_start_(){
+    local app_name="$1" device_id="$2" ticket="${3:-}" scopes="${4:-}"
+    local body="{\"client_type\":\"cli\",\"app_name\":\"${app_name}\",\"device_id\":\"${device_id}\""
+    [ -n "$ticket" ] && body="$body,\"ticket\":\"${ticket}\""
+    [ -n "$scopes" ] && body="$body,\"scopes\":${scopes}"
+    body="$body}"
+    local resp=
+    resp="$(NO_AUTH=1 ___x_cmd_hub_u_curl post /api/v0/auth/start --data-binary "$body")" || {
+        ___x_cmd_hub_u_handle_resp false "Failed to call /auth/start:"
+        return 1
+    }
+    # 不打 resp：token 与 verify_url（含 verify_id）均为敏感凭据，不得进日志
+    printf "%s" "$resp" | {
+        local token= verify_url=
+        ___x_cmd jo env . .token .verify_url
+        [ -n "$token" ] && [ -n "$verify_url" ] && printf '%s\n' "$token" "$verify_url"
+    }
+}
+
+# 调 /auth/start 并把 token/verify_url 读进调用方变量（依赖动态作用域：调用方需先 local 声明）
+___x_cmd_hub_account_login_begin_(){
+    local device_id="$1" ticket="${2:-}" scopes="${3:-}"
+    local stmp="$___X_CMD_HUB_TMP/login_start.$$"
+    ___x_cmd rmrf "$stmp" 2>/dev/null
+    if ! ___x_cmd_hub_account_login_start_ "x-cmd CLI" "$device_id" "$ticket" "$scopes" > "$stmp" ; then
+        ___x_cmd rmrf "$stmp" 2>/dev/null
+        return 1
+    fi
+    { read -r token; read -r verify_url; } < "$stmp"
+    ___x_cmd rmrf "$stmp" 2>/dev/null
+    [ -n "$token" ] && [ -n "$verify_url" ] || {
+        hub:error "Empty token/verify_url from /auth/start"
+        return 1
+    }
+}
+
+# ==================== 本人直接认证（wxqr / email：验证即登录，无授权确认页）====================
+
+# 微信扫码（统一认证）：start（ticket 绑定）→ relaytoken/短码 → 落 cfg → 终端二维码 → 立即退出。
+# 扫码回调后服务端自动激活，cfg 已就绪，'x hub' 命令随后直接可用。
+# token 在二维码就绪后才落 cfg：中途失败不覆盖 cfg 里已有的有效 token
+# 完整微信 OAuth URL 换短码跳转 URL（POST /account/wechat/qrshort），失败时回落完整 URL
+___x_cmd_hub_account_login_qrshort_(){
+    local full_url="$1"
+    local resp= short=
+    resp="$(NO_AUTH=1 ___x_cmd_hub_u_curl post /api/v0/account/wechat/qrshort --data-binary "{\"url\":\"${full_url}\"}")" || {
+        printf "%s" "$full_url"
+        return 0
+    }
+    short="$(printf "%s" "$resp" | ___x_cmd jo env . .url -- 'printf "%s" "$url"')"
+    printf "%s" "${short:-$full_url}"
 }
 
 ___x_cmd_hub_account_login_wechat_qr(){
-    local ticket; ticket="$(___x_cmd_hub_u_ticket_generate)" || return 1
+    local device_id= ticket=
+    device_id="$( ___x_cmd_hub_account_login_ensure_device )" || return 1
+    ticket="$(___x_cmd_hub_u_ticket_generate)" || return 1
+
+    local token= verify_url=
+    ___x_cmd_hub_account_login_begin_ "$device_id" "$ticket" || return 1
 
     local resp=
     resp="$(NO_AUTH=1 ___x_cmd_hub_u_curl get /api/v0/account/wechat/relaytoken "region==${___X_CMD_HUB_LOGIN_REGION}" "app==qr")" || {
@@ -96,32 +139,46 @@ ___x_cmd_hub_account_login_wechat_qr(){
         return 1
     }
 
-    local token=
-    token="$(printf "%s" "$resp" | ___x_cmd jo env . .token -- 'printf "%s" "$token"')"
-    [ -n "$token" ] || { hub:error "Empty relay token from cf-hub"; return 1; }
+    local relay_token=
+    relay_token="$(printf "%s" "$resp" | ___x_cmd jo env . .token -- 'printf "%s" "$token"')"
+    [ -n "$relay_token" ] || { hub:error "Empty relay token from cf-hub"; return 1; }
 
-    ___x_cmd_ui_tf true "Scan the QR code below using your authentication app to complete the login process."
-    ___x_cmd_hub_qrcode "$(___x_cmd_hub_wechat_url "$ticket" "$token")"
+    # 完整 OAuth URL ~470 字符 → QR 太大；换短码跳转 URL（10 分钟有效）再渲染
+    local qr_url=
+    qr_url="$(___x_cmd_hub_account_login_qrshort_ "$(___x_cmd_hub_wechat_url "$ticket" "$relay_token")")" || return 1
+    [ -n "$qr_url" ] || { hub:error "Empty short url from cf-hub"; return 1; }
 
-    ___x_cmd ui yesno "Have you successfully scanned the QR code?" || return 1
-    ___x_cmd_hub_account___verify "$ticket"
+    ___x_cmd_hub_cfg --set token="$token" || return 1
+
+    ___x_cmd_ui_tf true "Scan the QR code below using WeChat to log in."
+    ___x_cmd_hub_qrcode "$qr_url"
+    ___x_cmd_ui_tf true "After scanning, 'x hub' commands are ready to use (if you get 'Token not activated', wait a few seconds and retry)."
+    return 0
 }
 
+# 邮箱验证（统一认证）：start（ticket 绑定）→ 发验证邮件 → 落 cfg；用户点链接后服务端直接激活。
+# token 在邮件发出后才落 cfg：发信失败不覆盖 cfg 里已有的有效 token
 ___x_cmd_hub_account_login_email_witharg(){
     local email="$1"; [ -n "$email" ]  || M='Provide email'       N=hub log:ret:64
 
+    local device_id= ticket=
+    device_id="$( ___x_cmd_hub_account_login_ensure_device )" || return 1
+    ticket="$(___x_cmd_hub_u_ticket_generate)" || return 1
+
+    local token= verify_url=
+    ___x_cmd_hub_account_login_begin_ "$device_id" "$ticket" || return 1
+
     local resp=
-    resp="$(NO_AUTH=1 ___x_cmd_hub_u_curl post /api/v0/account/email/login -- "email=$email")" || {
+    resp="$(NO_AUTH=1 ___x_cmd_hub_u_curl post "/api/v0/account/email/login?ticket=${ticket}" -- "email=$email")" || {
         ___x_cmd_hub_u_handle_resp false "Failed to login with email $email:"
         return 1
     }
 
-    hub:debug "Login with email -> $email, resp -> $resp"
-    local ticket; ticket="$(printf "%s" "$resp" | ___x_cmd jo env . .ticket -- 'printf "%s" "$ticket"')"
-    ___x_cmd_ui_tf true "Verification Email Sent! Please check your email inbox (including the spam folder) to complete the verification process. "
-    ___x_cmd ui yesno "Email Verified" || return 1
+    ___x_cmd_hub_cfg --set token="$token" || return 1
 
-    ___x_cmd_hub_account___verify "$ticket"
+    ___x_cmd_ui_tf true "Verification Email Sent! Please check your email inbox (including the spam folder) to complete the verification process."
+    ___x_cmd_ui_tf true "After you click the link in the email, 'x hub' commands are ready to use (if you get 'Token not activated', wait a few seconds and retry)."
+    return 0
 }
 
 ___x_cmd_hub_account_login_email(){
@@ -142,172 +199,47 @@ ___x_cmd_hub_account_login_email(){
     ___x_cmd_hub_account_login_email_witharg "$email"
 }
 
-___x_cmd_hub_account_login_agent(){
-    local ___X_CMD_HUB_AGENT_POLL_INTERVAL=3
-    local ___X_CMD_HUB_AGENT_POLL_TIMEOUT=300
+___x_cmd_hub_account_login_website(){
+    local device_id=
+    device_id="$( ___x_cmd_hub_account_login_ensure_device )" || return 1
 
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --interval) ___X_CMD_HUB_AGENT_POLL_INTERVAL="$2" ; shift 2 ;;
-            --timeout)  ___X_CMD_HUB_AGENT_POLL_TIMEOUT="$2"  ; shift 2 ;;
-            *) break ;;
-        esac
-    done
+    local token= verify_url=
+    # 申请全量 scope（CLI 可用全部能力）。确认页默认读不默认写：只预勾读权限 + account:read（必选，服务端恒授予），
+    # files:write 须用户在确认页手动勾选
+    ___x_cmd_hub_account_login_begin_ "$device_id" "" '["files:read","rag:query","files:write","account:read"]' || return 1
 
-    local ticket; ticket="$(___x_cmd_hub_u_ticket_generate)" || return 1
+    # token 落 cfg（pending 态无害），浏览器授权后 x hub 子命令即用
+    ___x_cmd_hub_cfg --set token="$token"
 
-    local ___X_CMD_HUB_AGENT_TICKET_FILE="$___X_CMD_HUB_TMP/agent_ticket"
-    printf '%s\n' "$ticket" > "$___X_CMD_HUB_AGENT_TICKET_FILE"
-
-    local url; url="https://hub.x-cmd.com/login?ticket=${ticket}&expire=${___X_CMD_HUB_LOGIN_EXPIRE}&region=${___X_CMD_HUB_LOGIN_REGION}"
-
-    printf "URL=%s\n" "$url"
-    printf "MESSAGE=Please open the URL above in a browser to complete authentication. (If you are an agent, send the URL to the user and wait for them to authorize the login.)\n"
-    printf "STATUS=waiting\n"
-    printf "HINT=Polling for login completion. Wait for STATUS=success or STATUS=timeout. You may also run 'x hub login verify' to manually check the login status at any time.\n"
-
-    local elapsed=0
-    local agent_tmp="$___X_CMD_HUB_TMP/agent_verify.$$"
-
-    while [ "$elapsed" -lt "$___X_CMD_HUB_AGENT_POLL_TIMEOUT" ]; do
-        ___x_cmd_cmds sleep "$___X_CMD_HUB_AGENT_POLL_INTERVAL"
-        elapsed=$((elapsed + ___X_CMD_HUB_AGENT_POLL_INTERVAL))
-
-        # Try to get endpoint
-        local endpoint=
-        endpoint="$(NO_AUTH=1 ___x_cmd_hub_u_curl get /api/v0/account/ticket/endpoint ticket== 2>/dev/null | {
-            local msg=; local resp=
-            ___x_cmd jo env . resp=.endpoint .msg
-            [ -n "$resp" ] && printf "%s" "$resp"
-        })" 2>/dev/null || continue
-        [ -n "$endpoint" ] || continue
-
-        ___X_CMD_HUB_SERVICE_URL="$endpoint"
-
-        # Try to verify
-        ___x_cmd rmrf "$agent_tmp" 2>/dev/null
-        NO_AUTH=1 ___x_cmd_hub_u_curl get /api/v0/account/verify ticket== 2>/dev/null | {
-            local name=; local token=; local region=
-            ___x_cmd jo env . .name .token .region
-            [ -n "$token" ] || return 0
-            printf '%s\n' "$token" "$name" "$region" > "$agent_tmp"
-        }
-
-        [ -f "$agent_tmp" ] || continue
-
-        local token='' name='' region=''
-        { read -r token; read -r name; read -r region; } < "$agent_tmp"
-        ___x_cmd rmrf "$agent_tmp"
-
-        ___x_cmd_hub_cfg --set endpoint="$endpoint"
-        ___x_cmd_hub_cfg --set token="$token"
-
-        ___x_cmd rmrf "$___X_CMD_HUB_AGENT_TICKET_FILE" 2>/dev/null
-        printf "STATUS=success\n"
-        printf "NAME=%s\n" "$name"
-        printf "REGION=%s\n" "$region"
-        return 0
-    done
-
-    printf "STATUS=timeout\n"
-    printf "HINT=Run 'x hub login verify' to manually check the login status.\n"
-    ___x_cmd rmrf "$agent_tmp" 2>/dev/null
-    return 1
-}
-
-___x_cmd_hub_account_login_verify(){
-    local ticket="$1"
-    if [ -z "$ticket" ]; then
-        local ticket_file="$___X_CMD_HUB_TMP/agent_ticket"
-        if [ -f "$ticket_file" ]; then
-            { read -r ticket; } < "$ticket_file"
-        fi
+    hub:debug "Open url: ${verify_url%/*}/<redacted>"
+    local msg=
+    if msg=$(___x_cmd browse "$verify_url" 2>&1) ; then
+        ___x_cmd_ui_tf true "Browser opened for authorization. Log in (if needed) and click [Allow] on the consent page to complete login."
+    else
+        hub:warn "Failed to open url use browser ($msg)"
+        printf "Please open the url in your browser: %s\n" "$verify_url"
     fi
-    if [ -z "$ticket" ]; then
-        printf "STATUS=no_ticket\n"
-        ___x_cmd_ui_tf false "No pending login ticket found. Run 'x hub login' to start a new login session."
-        return 1
-    fi
-
-    local endpoint=
-    endpoint="$(NO_AUTH=1 ___x_cmd_hub_u_curl get /api/v0/account/ticket/endpoint ticket== 2>/dev/null | {
-        local msg=; local resp=
-        ___x_cmd jo env . resp=.endpoint .msg
-        [ -n "$resp" ] && printf "%s" "$resp"
-    })" 2>/dev/null
-
-    if [ -z "$endpoint" ]; then
-        printf "STATUS=pending\n"
-        return 0
-    fi
-
-    ___X_CMD_HUB_SERVICE_URL="$endpoint"
-
-    local vtmp="$___X_CMD_HUB_TMP/agent_verify.$$"
-    ___x_cmd rmrf "$vtmp" 2>/dev/null
-    NO_AUTH=1 ___x_cmd_hub_u_curl get /api/v0/account/verify ticket== 2>/dev/null | {
-        local name=; local token=; local region=
-        ___x_cmd jo env . .name .token .region
-        [ -n "$token" ] || return 0
-        printf '%s\n' "$token" "$name" "$region" > "$vtmp"
-    }
-
-    if [ -f "$vtmp" ]; then
-        local token='' name='' region=''
-        { read -r token; read -r name; read -r region; } < "$vtmp"
-        ___x_cmd rmrf "$vtmp"
-
-        ___x_cmd_hub_cfg --set endpoint="$endpoint"
-        ___x_cmd_hub_cfg --set token="$token"
-        ___x_cmd rmrf "$___X_CMD_HUB_TMP/agent_ticket" 2>/dev/null
-
-        printf "STATUS=success\n"
-        printf "NAME=%s\n" "$name"
-        printf "REGION=%s\n" "$region"
-        return 0
-    fi
-
-    ___x_cmd rmrf "$vtmp" 2>/dev/null
-    printf "STATUS=pending\n"
+    ___x_cmd_ui_tf true "Note: read-only access is granted by default. Tick 'Upload and delete files' on the consent page before [Allow] if you need to upload."
+    ___x_cmd_ui_tf true "After you click [Allow], 'x hub' commands are ready to use (if you get 'Token not activated', wait a few seconds and retry)."
     return 0
 }
 
-# TODO: refactor
-___x_cmd_hub_account___verify() {
-    local ticket="$1" ; [ -n "$ticket" ]     || M='Please provide ticket' N=hub log:ret:64
+# 非阻塞：token 直接写入 cfg 并输出 URL + TOKEN + DEVICE_ID 后立即退出（pending 态落 cfg 无害）。
+# AI 无需等待——用户授权前业务请求 401 token_not_active（激活传播最长 60s）重试即可，
+# 授权后所有 x hub 子命令自动可用。
+___x_cmd_hub_account_login_agent(){
+    local device_id=
+    device_id="$( ___x_cmd_hub_account_login_ensure_device )" || return 1
 
-    local endpoint=
-    endpoint="$(NO_AUTH=1 ___x_cmd_hub_u_curl get /api/v0/account/ticket/endpoint ticket== | {
-        local msg=; local resp=
-        ___x_cmd jo env . resp=.endpoint .msg
-        if [ -z "$resp" ]; then
-            ___x_cmd_hub_u_handle_resp false "Failed to get endpoint:"
-            return 1
-        fi
-        printf "%s" "$resp"
-    })" || return 1
+    local token= verify_url=
+    ___x_cmd_hub_account_login_begin_ "$device_id" || return 1
 
-    ___X_CMD_HUB_SERVICE_URL="$endpoint"
-    ___x_cmd_hub_cfg --set endpoint="$endpoint"
+    ___x_cmd_hub_cfg --set token="$token"
 
-    NO_AUTH=1 ___x_cmd_hub_u_curl get /api/v0/account/verify ticket== | {
-        local name= ; local id=; local plan= ; local email= ; local token=; local msg=; local region=;
-        ___x_cmd jo env . .name .plan .email \
-            .region .token .endpoint \
-            .token .msg
-
-        [ -n "$token" ] || {
-            ___x_cmd_hub_u_handle_resp false "Failed to verify token:"
-            ___x_cmd_ui_tf false "Failed to login, please check your token" >&2
-            return 1
-        }
-
-        ___x_cmd_hub_u_handle_resp true "Account info:" \
-            "name: $name" \
-            "region: $region" ${email:+"email: $email"}
-
-        ___x_cmd_hub_cfg --set token="${token}"
-    }
-
-    ___x_cmd_ui_tf true "Login success"
+    printf "URL=%s\n" "$verify_url"
+    printf "TOKEN=%s\n" "$token"
+    printf "DEVICE_ID=%s\n" "$device_id"
+    printf "STATUS=waiting\n"
+    printf "HINT=Non-blocking. Send the URL to the user and ask them to open it and click [Allow]. Everything is ready: any API call with 'Authorization: <TOKEN>' and 'X-Device-Id: <DEVICE_ID>' works once the user authorizes — retry on 401 token_not_active (may take up to 60s). Config is already saved; 'x hub' commands work after authorization.\n"
+    return 0
 }
