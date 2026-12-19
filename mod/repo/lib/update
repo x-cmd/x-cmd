@@ -7,10 +7,23 @@ ___x_cmd_repo_update(){
         -h|--help)      ___x_cmd help -m repo update ; return 0 ;;
     esac
 
+    # Every id is processed even when one of them fails: a repo that
+    # cannot be updated says nothing about the next one.
+    local rc=0 id
     while [ $# -gt 0 ]; do
-        ___x_cmd_repo_update_one "$1" || return $?
+        id="$1"
+
+        ___x_cmd_repo_update_one "$id" || rc=1
+
+        # Push even when a worktree could not fast-forward: the
+        # committed state is still worth publishing, and the
+        # worktrees that are mid-work are asked about first.
+        ___x_cmd_repo_push "$id" || rc=1
+
         shift
     done
+
+    return $rc
 }
 
 ___x_cmd_repo_update_one(){
@@ -74,6 +87,10 @@ ___x_cmd_repo_create_bare(){
 
     ___x_cmd git clone --bare "$url" "$bare" || return $?
 
+    # 'git clone --bare' writes no fetch refspec: give the bare one so
+    # a later fetch can move refs/remotes/origin/*.
+    ___x_cmd_repo_bare_tracking_ "$bare" || return $?
+
     # Empty repository: clone --bare succeeded but the bare has no commits.
     # 'git worktree add' would fail on the unborn HEAD. Refuse with a tip
     # pointing to 'x repo init', which is the explicit bootstrap path.
@@ -107,9 +124,149 @@ ___x_cmd_repo_wt_set_upstream(){
 }
 
 ___x_cmd_repo_update_bare(){
-    local bare="$1" main="$2"
+    local gitdir="$1" main="$2"
+
+    # The caller hands us the worktree's gitdir; the bare is its common
+    # dir (a worktree and the bare share one set of refs).
+    local bare
+    bare=$(___x_cmd git -C "$gitdir" rev-parse --git-common-dir 2>/dev/null) || bare="$gitdir"
+
+    # The bare has no fetch refspec until this runs (git clone --bare
+    # writes none), and a fetch without a destination moves no ref.
+    ___x_cmd_repo_bare_tracking_ "$bare" || return $?
 
     ___x_cmd git -C "$bare" fetch --all --prune || return $?
 
-    ___x_cmd git -C "$main" merge --ff-only "@{u}"
+    # Every worktree of the repo catches up: each one fast-forwards
+    # from the remote-tracking ref of the branch it has checked out.
+    # The bare's refs/remotes/origin/* holds the remote state;
+    # refs/heads/* holds the local state and belongs to the worktrees.
+    local rc=0 wt branch tracking
+    while IFS="$___X_CMD_UNSEENCHAR_HT" read -r wt branch; do
+        [ -n "$wt" ] || continue
+        [ "$wt" = "$bare" ] && continue
+        [ -n "$branch" ] || continue
+
+        tracking="refs/remotes/origin/$branch"
+
+        # The remote has no such branch (an empty remote, a branch that
+        # only exists locally). Nothing to sync.
+        ___x_cmd git -C "$bare" rev-parse --verify --quiet "$tracking" >/dev/null 2>&1 || continue
+
+        if ! ___x_cmd git -C "$wt" merge --ff-only "$tracking"; then
+            ___x_cmd log :repo error -m "$wt did not fast-forward to $tracking - it has local commits or uncommitted changes."
+            rc=1
+        fi
+    done <<EOF
+$(___x_cmd_repo_worktrees_ "$bare")
+EOF
+
+    return $rc
+}
+
+# List the worktrees of a repo with the branch each has checked out:
+# "<path>\t<branch>" per line. The bare itself is in the list too (its
+# HEAD branch) - the caller skips it.
+___x_cmd_repo_worktrees_(){
+    local bare="$1"
+    ___x_cmd git -C "$bare" worktree list --porcelain 2>/dev/null | ___x_cmd_cmds awk '
+        /^worktree /{ wt=substr($0, 10); gsub(/^"|"$/, "", wt); next }
+        /^branch /{ if (wt != "") print wt "\t" substr($2, 12); next }
+    '
+}
+
+# Push the branches of a repo's worktrees to the remote.
+#
+# The bare's origin is the remote url and a worktree shares the bare's
+# config, so a push from the worktree publishes the branch. Only
+# branches with a worktree are pushed - a branch nobody works in is
+# not this command's business.
+___x_cmd_repo_push(){
+    local id="$1"
+    local x_
+    ___x_cmd_repo_resolve_ "$id" || return $?
+    local main="$x_"
+    local bare="$___X_CMD_REPO_ROOT/.bare/${main#"$___X_CMD_REPO_ROOT/"}.git"
+
+    [ -d "$bare" ] || return 0
+
+    # Collect the worktrees that are mid-work first: the question
+    # needs the terminal, and a loop reading the worktree list would
+    # take it.
+    local dirty="" wt branch
+    while IFS="$___X_CMD_UNSEENCHAR_HT" read -r wt branch; do
+        [ -n "$wt" ] || continue
+        [ "$wt" = "$bare" ] && continue
+        [ -n "$branch" ] || continue
+        [ -n "$(___x_cmd git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null)" ] || continue
+        dirty="$dirty$wt ($branch)
+"
+    done <<EOF
+$(___x_cmd_repo_worktrees_ "$bare")
+EOF
+
+    local push_dirty=1
+    if [ -n "$dirty" ]; then
+        if ! ___x_cmd_repo_confirm "Uncommitted changes in:
+$dirty
+Push these branches anyway?"; then
+            push_dirty=0
+        fi
+    fi
+
+    local rc=0
+    while IFS="$___X_CMD_UNSEENCHAR_HT" read -r wt branch; do
+        [ -n "$wt" ] || continue
+        [ "$wt" = "$bare" ] && continue
+        [ -n "$branch" ] || continue
+
+        if [ "$push_dirty" = "0" ] && [ -n "$(___x_cmd git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+            ___x_cmd log :repo warn -m "Skipped the push of $branch - $wt has uncommitted changes."
+            continue
+        fi
+
+        # Nothing to publish: the remote has the branch where it is.
+        # (The fetch above made the tracking ref current.)
+        local ahead=""
+        if ___x_cmd git -C "$wt" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+            ahead=$(___x_cmd git -C "$wt" rev-list --count "refs/remotes/origin/$branch..refs/heads/$branch" 2>/dev/null) || ahead=""
+            if [ "$ahead" = "0" ]; then
+                continue
+            fi
+        else
+            # The remote has no such branch. Only a designed worktree
+            # (@<wtname>) publishes a new one - that is where someone's
+            # work lives. The default worktree just mirrors the repo,
+            # and pushing it would create a stray branch (and a 403 on
+            # every repo the user cannot write to).
+            case "${wt##*/}" in
+                *@*)  ;;
+                *)    continue ;;
+            esac
+        fi
+
+        ___x_cmd git -C "$wt" push origin "$branch" || rc=1
+    done <<EOF
+$(___x_cmd_repo_worktrees_ "$bare")
+EOF
+
+    return $rc
+}
+
+# Ask before doing something that is not undoable.
+#
+# No tty on stdin (an agent, a pipe): the answer is no - the caller
+# reports what it skipped.
+___x_cmd_repo_confirm(){
+    local msg="$1"
+
+    [ -t 0 ] || return 1
+
+    printf '\n%s [y/N] ' "$msg"
+    local ans=""
+    read -r ans || ans=""
+    case "$ans" in
+        y|Y|yes|YES)  return 0 ;;
+        *)            return 1 ;;
+    esac
 }

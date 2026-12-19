@@ -8,6 +8,42 @@ ___x_cmd_repo_bare(){
     printf "%s\n" "$___X_CMD_REPO_ROOT/.bare/${x_#"$___X_CMD_REPO_ROOT/"}.git"
 }
 
+# Make the bare keep the remote state in refs/remotes/origin/*.
+#
+# 'git clone --bare' writes no fetch refspec, so a fetch on the bare
+# has no destination and lands in FETCH_HEAD only - the bare's refs
+# never move. The local branches (refs/heads/*) cannot be the
+# destination either: they belong to the worktrees (a worktree and
+# the bare share one set of refs), and git refuses to fetch into a
+# branch that is checked out somewhere.
+#
+# The remote-tracking namespace is what a normal clone uses, and it is
+# the only place a fetch can write in this layout: the bare holds the
+# remote state, the worktrees hold the local state.
+___x_cmd_repo_bare_tracking_(){
+    local bare="$1"
+    local fetch="" mirror=""
+
+    fetch=$(___x_cmd git -C "$bare" config --get-all remote.origin.fetch 2>/dev/null) || fetch=""
+    mirror=$(___x_cmd git -C "$bare" config --get remote.origin.mirror 2>/dev/null) || mirror=""
+
+    # A mirror bare already keeps the remote state as it is.
+    if [ -n "$mirror" ]; then
+        return 0
+    fi
+
+    case "$fetch" in
+        *refs/remotes/origin/*)  return 0 ;;
+    esac
+
+    # Anything else either has no destination at all or writes into the
+    # worktrees' namespace. Replace it with the remote-tracking one.
+    ___x_cmd git -C "$bare" config --unset-all remote.origin.fetch >/dev/null 2>&1
+    ___x_cmd git -C "$bare" config --add remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || return $?
+
+    return 0
+}
+
 ___x_cmd_repo_wt_path(){
     case "${1-}" in
         -h|--help)  ___x_cmd help -m repo wt-path "$@" ; return 0 ;;

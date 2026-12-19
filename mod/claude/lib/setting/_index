@@ -86,24 +86,61 @@ ___x_cmd_claude_globalsetting_locate_(){
     x_="$HOME/.claude/settings.json"
 }
 
+___x_cmd_claude_projectroot_(){
+    #   Locate the project root: the nearest ancestor holding .git, else .x-cmd,
+    #   else the current directory.
+    #
+    #   The search must stop at the project root. $HOME/.claude is the *user*
+    #   config dir, not a project, and $HOME/.claude/settings.local.json is not
+    #   a settings scope Claude Code reads -- the user level scope is
+    #   ~/.claude/settings.json and the project local scope is
+    #   <project>/.claude/settings.local.json.
+
+    local cur="$PWD"
+
+    while [ -n "$cur" ]; do
+        if [ -e "$cur/.git" ] || [ -e "$cur/.x-cmd" ]; then
+            x_="$cur"
+            return 0
+        fi
+        local parent="${cur%/*}"
+        [ "$parent" != "$cur" ] || break
+        cur="$parent"
+    done
+
+    x_="$PWD"
+    return 1
+}
+
 ___x_cmd_claude_setting_locate_or_create_(){
     local settings_file="${1:-".claude/settings.local.json"}"
 
-    local start_searching="$PWD"
-    if ___x_cmd locatefolder_ "$start_searching" "$settings_file"; then
-        x_="${x_}/$settings_file"
-    elif ___x_cmd locatefolder_ "$start_searching" ".claude"; then
-        x_="${x_}/$settings_file"
-    elif ___x_cmd locatefolder_ "$start_searching" ".git"; then
-        claude:info "Cannot find .claude folder, but found .git folder -> $x_"
-        claude:info "Will create .claude folder in $x_"
-        x_="${x_}/$settings_file"
-    elif ___x_cmd locatefolder_ "$start_searching" ".x-cmd"; then
-        claude:info "Cannot find .claude folder, but found .x-cmd folder -> $x_"
-        claude:info "Will create .claude folder in $x_"
-        x_="${x_}/$settings_file"
-    else
-        N=claude M="Cannot locate any .claude, .git, .x-cmd folder in $start_searching" log:ret:1
+    local project_root=""
+    ___x_cmd_claude_projectroot_
+    project_root="$x_"
+
+    #   Prefer the nearest .claude inside the project -- a monorepo sub-package
+    #   may have its own, and Claude Code reads the settings of the cwd and of
+    #   its parents up to the project root. The search stops at the project
+    #   root, so $HOME/.claude -- the *user* config dir -- is never picked up.
+
+    x_="$project_root/$settings_file"
+
+    local cur="$PWD"
+    local parent=""
+    while [ "$cur" != "$project_root" ]; do
+        if [ -f "$cur/$settings_file" ] || [ -d "$cur/.claude" ]; then
+            x_="$cur/$settings_file"
+            break
+        fi
+        parent="${cur%/*}"
+        [ "$parent" != "$cur" ] || break
+        cur="$parent"
+    done
+
+    if [ ! -f "$x_" ] && [ ! -d "${x_%/*}" ]; then
+        claude:info "Cannot find .claude folder in ${x_%/*}"
+        claude:info "Will create .claude folder in ${x_%/*}"
     fi
 
     [ -f "$x_" ] || {
@@ -118,10 +155,22 @@ ___x_cmd_claude_setting_locate_or_create_(){
 ___x_cmd_claude_setting_locate_(){
     local settings_file="${1:-".claude/settings.local.json"}"
 
-    if ___x_cmd locatefolder_ "$PWD" "$settings_file"; then
-        x_="$x_/$settings_file"
-    elif ___x_cmd locatefolder_ "$PWD" ".claude/"; then
-        return 1
-    fi
+    local project_root=""
+    ___x_cmd_claude_projectroot_
+    project_root="$x_"
 
+    local cur="$PWD"
+    local parent=""
+    while [ "$cur" != "$project_root" ]; do
+        if [ -f "$cur/$settings_file" ]; then
+            x_="$cur/$settings_file"
+            return 0
+        fi
+        parent="${cur%/*}"
+        [ "$parent" != "$cur" ] || break
+        cur="$parent"
+    done
+
+    [ -f "$project_root/$settings_file" ] || return 1
+    x_="$project_root/$settings_file"
 }
