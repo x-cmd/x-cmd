@@ -32,6 +32,39 @@ function touch(){
     }
 }
 
+function ___x_cmd____rcpwsh_find_msysbash(){
+    $xcmdbash_path = "$HOME\.x-cmd.root\data\git-for-windows\bin\bash.exe"
+    $msysbash_paths = @(
+        $xcmdbash_path,
+        "C:\Program Files\Git\bin\bash.exe",
+        "C:\Program Files (x86)\Git\bin\bash.exe",
+        "$HOME\AppData\Local\Programs\Git\bin\bash.exe",
+        "$HOME\scoop\apps\git\current\bin\bash.exe",
+        "C:\scoop\apps\git\current\bin\bash.exe"
+    )
+
+    # scoop may live on any drive, so ask scoop itself where it is
+    if ($env:GIT_INSTALL_ROOT) {
+        $msysbash_paths += "$env:GIT_INSTALL_ROOT\bin\bash.exe"
+    }
+    if ($env:SCOOP) {
+        $msysbash_paths += "$env:SCOOP\apps\git\current\bin\bash.exe"
+        $msysbash_paths += "$env:SCOOP\apps\portablegit\current\bin\bash.exe"
+    }
+    if ($env:SCOOP_GLOBAL) {
+        $msysbash_paths += "$env:SCOOP_GLOBAL\apps\git\current\bin\bash.exe"
+        $msysbash_paths += "$env:SCOOP_GLOBAL\apps\portablegit\current\bin\bash.exe"
+    }
+
+    foreach ($msysbash_path in $msysbash_paths) {
+        if (Test-Path $msysbash_path -PathType Leaf) {
+            return $msysbash_path
+        }
+    }
+
+    return ""
+}
+
 function ___x_cmd____rcpwsh_get_msysbash(){
     param(
         [Parameter(Mandatory=$false)]
@@ -40,44 +73,31 @@ function ___x_cmd____rcpwsh_get_msysbash(){
 
     if ($env:___X_CMD_RCPWSH_MSYSBASH_PATH) {
         return $env:___X_CMD_RCPWSH_MSYSBASH_PATH
-    } else {
-        $xcmdbash_path = "$HOME\.x-cmd.root\data\git-for-windows\bin\bash.exe"
-        $msysbash_paths = @(
-            $xcmdbash_path,
-            "C:\Program Files\Git\bin\bash.exe",
-            "C:\Program Files (x86)\Git\bin\bash.exe",
-            "$HOME\scoop\apps\git\current\bin\bash.exe",
-            "$HOME\AppData\Local\Programs\Git\bin\bash.exe",
-            "C:\scoop\apps\git\current\bin\bash.exe"
-        )
+    }
 
-        $msysbash_found = $false
-        foreach ($msysbash_path in $msysbash_paths) {
-            if (Test-Path $msysbash_path -PathType Leaf) {
-                $msysbash_found = $true
-                break
-            }
-        }
-
-        if (-not $msysbash_found) {
-            if ($ProbeOnly) { return "" }
-            $xbatfile = "$HOME\x-cmd.bat"
-            if (-not (Test-Path $xbatfile -PathType Leaf)) {
-                $xbaturl = "https://get.x-cmd.com/x-cmd.bat"
-                Write-Host "- I|x: Download the x-cmd.bat script file from '$xbaturl' to '$xbatfile'"
-                Invoke-WebRequest -Uri "$xbaturl" -OutFile "$xbatfile"
-            }
-            & $xbatfile "$HOME\.x-cmd.root\bin\x" pwsh --setup *>&1 | ForEach-Object { Write-Host $_ }
-
-            $msysbash_path = ""
-            if (Test-Path $xcmdbash_path -PathType Leaf) {
-                $msysbash_path = $xcmdbash_path
-            }
-        }
-
+    $msysbash_path = ___x_cmd____rcpwsh_find_msysbash
+    if ($msysbash_path) {
         $env:___X_CMD_RCPWSH_MSYSBASH_PATH = $msysbash_path
         return $msysbash_path
     }
+
+    if ($ProbeOnly) { return "" }
+
+    $xbatfile = "$HOME\x-cmd.bat"
+    if (-not (Test-Path $xbatfile -PathType Leaf)) {
+        $xbaturl = "https://get.x-cmd.com/x-cmd.bat"
+        Write-Host "- I|x: Download the x-cmd.bat script file from '$xbaturl' to '$xbatfile'"
+        Invoke-WebRequest -Uri "$xbaturl" -OutFile "$xbatfile"
+    }
+    & $xbatfile "$HOME\.x-cmd.root\bin\x" pwsh --setup *>&1 | ForEach-Object { Write-Host $_ }
+
+    # Probe again: x-cmd.bat may have found an existing shell (e.g. the one
+    # scoop installed) and skipped installing its own git-for-windows, so
+    # ~/.x-cmd.root/data/git-for-windows/bin/bash.exe may not exist at all.
+    $msysbash_path = ___x_cmd____rcpwsh_find_msysbash
+
+    $env:___X_CMD_RCPWSH_MSYSBASH_PATH = $msysbash_path
+    return $msysbash_path
 }
 
 function msysbash(){

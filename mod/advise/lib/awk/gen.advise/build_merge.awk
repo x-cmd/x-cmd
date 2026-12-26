@@ -10,7 +10,7 @@ BEGIN{
     # or "all"/empty to keep every language
     # Known language codes: only keys in this set are treated as languages
     # when filtering, so two-letter non-language keys (e.g. "on", "go") survive
-    arr_cut( _langs_all, "en,zh,de,es,fr,it,pt,ru,uk,ja,ko,cs,pl,ro,tr,vi,th,id", "," )
+    arr_cut( _langs_all, "en,zh,de,es,fr,it,pt-br,pt-pt,ru,uk,ja,ko,cs,pl,ro,tr,vi,th,id", "," )
     for (_i in _langs_all)  LANG_ALL_SET[ "\"" _langs_all[_i] "\"" ] = 1
 
     LANG_FILTER = ENVIRON[ "X_CMD_ADVISE_LANG_FILTER" ]
